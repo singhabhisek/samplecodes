@@ -1,0 +1,61 @@
+const fs = require('fs');
+const { v4: uuidv4 } = require('uuid');
+
+const inputFile = 'artillery-report.json';
+const outputDir = './allure-results';
+const SLA_MS = 10;
+
+if (!fs.existsSync(inputFile)) {
+  console.error("❌ artillery-report.json not found!");
+  process.exit(1);
+}
+if (!fs.existsSync(outputDir)) fs.mkdirSync(outputDir);
+
+const report = JSON.parse(fs.readFileSync(inputFile, 'utf8'));
+const aggregate = report.aggregate;
+
+const steps = [];
+
+// Loop over all summaries that start with plugins.metrics-by-endpoint.response_time.
+for (const key of Object.keys(aggregate.summaries)) {
+  if (!key.startsWith('plugins.metrics-by-endpoint.response_time.')) continue;
+
+  const endpoint = key.replace('plugins.metrics-by-endpoint.response_time.', '');
+  const latency = aggregate.summaries[key];
+  if (!latency) continue;
+
+  const mean = latency.mean || 0;
+  const p90 = latency.p90 || 0;
+  const p95 = latency.p95 || 0;
+
+  // Get transaction count
+  const trxCountKey = `plugins.metrics-by-endpoint.${endpoint}.codes.200`;
+  const trxCount = aggregate.counters[trxCountKey] || 0;
+
+  const status = p95 > SLA_MS ? 'failed' : 'passed';
+
+  steps.push({
+    name: `${endpoint} → trx: ${trxCount}, mean: ${mean}ms, p90: ${p90}ms, p95: ${p95}ms (SLA ${SLA_MS}ms)`,
+    status,
+    stage: "finished"
+  });
+}
+
+// Build Allure test
+const result = {
+  uuid: uuidv4(),
+  name: "Business Scenario: All Endpoints",
+  fullName: "Business Scenario: All Endpoints",
+  status: steps.some(s => s.status === 'failed') ? 'failed' : 'passed',
+  stage: "finished",
+  steps: steps,
+  attachments: [
+    { name: "Raw Artillery JSON", type: "application/json", source: "artillery-report.json" }
+  ],
+  parameters: [{ name: "SLA (ms)", value: SLA_MS }]
+};
+
+// Save result
+const outFile = `${outputDir}/${result.uuid}-result.json`;
+fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
+console.log(`✅ Endpoint-level Allure summary created: ${outFile}`);
