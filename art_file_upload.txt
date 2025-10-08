@@ -1,0 +1,541 @@
+import streamlit as st
+import pandas as pd
+import json
+from datetime import datetime, timezone
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go 
+
+st.set_page_config(page_title="Artillery Performance Dashboard", layout="wide")
+
+def ms_to_dt(ms):
+    """Converts timestamp in milliseconds to a datetime object with UTC timezone."""
+    try:
+        # Artillery timestamps are typically in ms
+        ms_int = int(ms)
+    except Exception:
+        return None
+    return datetime.fromtimestamp(ms_int/1000, tz=timezone.utc)
+
+def build_dataframe(report):
+    """
+    Parses the Artillery JSON report into a Pandas DataFrame.
+    Extracts overall aggregate stats and intermediate bucket stats.
+    """
+    rows = []
+    # 1. Aggregate Row (Overall Summary)
+    agg = report.get("aggregate", {})
+    if agg:
+        first = agg.get("firstMetricAt", None)
+        last = agg.get("lastMetricAt", None)
+        period_start = ms_to_dt(first) if first else None
+        period_end = ms_to_dt(last) if last else None
+        summaries = agg.get("summaries", {})
+        rt_summary = summaries.get("http.response_time", {})
+        counters = agg.get("counters", {})
+        
+        # Extract new summary fields
+        total_bytes_received = counters.get("http.bytes_received", None)
+        total_vusers_created = counters.get("vusers.created", None)
+        total_vusers_completed = counters.get("vusers.completed", None)
+
+        rows.append({
+            "period_label": "aggregate",
+            "period_start": period_start,
+            "period_end": period_end,
+            "scope": "overall",
+            "requests": counters.get("http.requests", None),
+            "codes_200": counters.get("http.codes.200", None),
+            "mean_rt_ms": rt_summary.get("mean", None),
+            "max_rt_ms": rt_summary.get("max", None),
+            "p90_ms": rt_summary.get("p90", None),
+            "p95_ms": rt_summary.get("p95", None),
+            "count": rt_summary.get("count", None),
+            # Fail count based on cumulative requests minus cumulative 200s
+            "fail_count": (counters.get("http.requests", 0) - counters.get("http.codes.200", 0)) if counters.get("http.requests") is not None else None,
+            "hits_per_sec": agg.get("rates", {}).get("http.request_rate", None),
+            # New aggregate fields
+            "total_bytes_received": total_bytes_received,
+            "vusers_created": total_vusers_created,
+            "vusers_completed": total_vusers_completed,
+        })
+
+    # 2. Intermediate Buckets (Time-series data)
+    for bucket in report.get("intermediate", []):
+        ts = bucket.get("firstMetricAt") or bucket.get("firstCounterAt") or bucket.get("period")
+        period_start = ms_to_dt(ts)
+        period_end = ms_to_dt(bucket.get("lastMetricAt") or bucket.get("lastCounterAt") or bucket.get("period"))
+        counters = bucket.get("counters", {})
+        rates = bucket.get("rates", {})
+        summaries = bucket.get("summaries", {})
+        rt_summary = summaries.get("http.response_time", {})
+
+        # Overall bucket stats (Cumulative counters are stored here)
+        rows.append({
+            "period_label": str(bucket.get("period")),
+            "period_start": period_start,
+            "period_end": period_end,
+            "scope": "overall",
+            "requests": counters.get("http.requests", None),
+            "codes_200": counters.get("http.codes.200", None), # Cumulative success count
+            "mean_rt_ms": rt_summary.get("mean", None),
+            "max_rt_ms": rt_summary.get("max", None),
+            "p90_ms": rt_summary.get("p90", None),
+            "p95_ms": rt_summary.get("p95", None),
+            "count": rt_summary.get("count", None),
+            # Fail count based on cumulative requests minus cumulative 200s
+            "fail_count": (counters.get("http.requests", 0) - counters.get("http.codes.200", 0)) if counters.get("http.requests") is not None else None,
+            "hits_per_sec": rates.get("http.request_rate", None),
+            # Placeholders for aggregate fields in intermediate buckets
+            "total_bytes_received": None,
+            "vusers_created": None,
+            "vusers_completed": None,
+        })
+
+        # Endpoint-specific summaries from the metrics-by-endpoint plugin
+        for k, v in summaries.items():
+            if k.startswith("plugins.metrics-by-endpoint.response_time."):
+                endpoint_name = k.split(".")[-1]
+                rows.append({
+                    "period_label": str(bucket.get("period")),
+                    "period_start": period_start,
+                    "period_end": period_end,
+                    "scope": endpoint_name,
+                    "requests": v.get("count", None), # Use endpoint count as requests for accurate aggregation
+                    "codes_200": None, 
+                    "mean_rt_ms": v.get("mean", None),
+                    "max_rt_ms": v.get("max", None),
+                    "p90_ms": v.get("p90", None),
+                    "p95_ms": v.get("p95", None),
+                    "count": v.get("count", None),
+                    "fail_count": None, 
+                    "hits_per_sec": None,
+                    # Placeholders for aggregate fields in endpoint buckets
+                    "total_bytes_received": None,
+                    "vusers_created": None,
+                    "vusers_completed": None,
+                })
+
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(["period_start", "scope"], ascending=[True, True]).reset_index(drop=True)
+    return df
+
+def process_report_data(report_json):
+    """Parses JSON report, calculates bucket deltas, and stores DataFrame in session state."""
+    try:
+        df = build_dataframe(report_json)
+        
+        # --- Calculate Delta for overall counts (to fix Pass/Fail plot) ---
+        # 1. Isolate the 'overall' intermediate data and sort by time
+        df_overall_time = df[(df["scope"] == "overall") & (df["period_label"] != "aggregate")].sort_values("period_start").reset_index()
+        
+        if not df_overall_time.empty:
+            # 2. Calculate the difference (delta) between consecutive buckets for cumulative stats
+            # requests and codes_200 are the cumulative counters from Artillery
+            df_overall_time["requests_bucket"] = df_overall_time["requests"].diff().fillna(df_overall_time["requests"])
+            df_overall_time["codes_200_bucket"] = df_overall_time["codes_200"].diff().fillna(df_overall_time["codes_200"])
+            
+            # Fail count delta = total requests delta - success requests delta
+            df_overall_time["fail_count_bucket"] = df_overall_time["requests_bucket"] - df_overall_time["codes_200_bucket"]
+            
+            # 3. Merge new columns back into the main DataFrame
+            original_indices = df[(df["scope"] == "overall") & (df["period_label"] != "aggregate")].index
+            df.loc[original_indices, "codes_200_bucket"] = df_overall_time["codes_200_bucket"].values
+            df.loc[original_indices, "fail_count_bucket"] = df_overall_time["fail_count_bucket"].values
+        
+        # Fill NaN for endpoint-specific rows and aggregate row
+        df["codes_200_bucket"] = df["codes_200_bucket"].fillna(0)
+        df["fail_count_bucket"] = df["fail_count_bucket"].fillna(0)
+        # --- END NEW DELTA CALCULATION ---
+
+        st.session_state.df = df
+        st.session_state.report_data = report_json
+        st.toast("Report loaded and processed successfully!")
+    except Exception as e:
+        st.error(f"Error processing report: {e}")
+        st.session_state.df = pd.DataFrame() # Clear data on failure
+
+# --- Initialization and Data Loading Logic ---
+
+# Initialize session state for data
+if 'df' not in st.session_state:
+    st.session_state.df = pd.DataFrame()
+if 'report_data' not in st.session_state:
+    st.session_state.report_data = None
+
+
+# Sidebar controls
+st.sidebar.header("Data Source")
+uploaded_file = st.sidebar.file_uploader("Upload Artillery JSON report", type=["json"])
+
+# Logic to load report using the submit button
+if uploaded_file is not None:
+    try:
+        report_to_load = json.load(uploaded_file)
+        if st.sidebar.button("Load & Submit Report"):
+            process_report_data(report_to_load)
+    except json.JSONDecodeError:
+        st.sidebar.error("Invalid JSON file. Please ensure it is a valid Artillery report.")
+    except Exception as e:
+        st.sidebar.error(f"Error reading file: {e}")
+else:
+    st.sidebar.info("Upload a JSON file and click 'Load & Submit Report' to begin.")
+
+df = st.session_state.df
+
+if df.empty:
+    st.info("Please upload an Artillery JSON report and click 'Load & Submit Report' to visualize data.")
+    st.stop()
+
+
+# --- Dashboard Filters (Only visible if data is loaded) ---
+
+st.sidebar.header("Filter Controls")
+
+# Calculate time range for filters
+time_min = df["period_start"].min()
+time_max = df["period_start"].max()
+
+# Handle case where no period_start/end exists (e.g., aggregate-only report)
+if pd.isna(time_min) or pd.isna(time_max):
+    st.warning("No timestamped metric buckets found in report. Filtering disabled.")
+    start_dt = datetime.min.replace(tzinfo=timezone.utc)
+    end_dt = datetime.max.replace(tzinfo=timezone.utc)
+else:
+    start_time = st.sidebar.date_input("Start date (UTC)", value=time_min.date(), min_value=time_min.date(), max_value=time_max.date())
+    end_time = st.sidebar.date_input("End date (UTC)", value=time_max.date(), min_value=time_min.date(), max_value=time_max.date())
+
+    # time-of-day sliders for finer selection
+    start_hour = st.sidebar.slider("Start hour (UTC)", 0, 23, 0)
+    end_hour = st.sidebar.slider("End hour (UTC)", 0, 23, 23)
+
+    # Combine date and time
+    start_dt = datetime.combine(start_time, datetime.min.time()).replace(tzinfo=timezone.utc).replace(hour=start_hour)
+    end_dt = datetime.combine(end_time, datetime.min.time()).replace(tzinfo=timezone.utc).replace(hour=end_hour)
+
+
+# Scopes multi-select
+# Remove 'overall' from the explicit options list so users select endpoints directly
+scopes = [s for s in df["scope"].unique().tolist() if s != "overall"]
+default_scopes = scopes if "overall" in df["scope"].unique() else [] # Default to all endpoints if 'overall' is present
+selected_scopes = st.sidebar.multiselect("Select scopes/endpoints", options=scopes, default=default_scopes)
+
+# Use 'overall' scope only for charts that rely on test-wide metrics (Hits/sec, Pass/Fail time-series)
+scopes_to_filter = selected_scopes + ["overall"]
+
+# Filter df based on time and selected scopes (including 'overall' for overall charts)
+df_filtered = df[(df["period_start"] >= start_dt) & (df["period_start"] <= end_dt) & (df["scope"].isin(scopes_to_filter))].copy()
+
+# New: Filter for tables and per-endpoint charts (excludes 'overall' to prevent duplication)
+df_endpoint_view = df_filtered[df_filtered["scope"] != "overall"].copy()
+
+
+# --- Dashboard Summary Section (Professional Summary) ---
+
+st.header("Test Run Overview")
+# Find the overall aggregate row for summary metrics
+agg_row = df[(df["scope"]=="overall") & (df["period_label"]=="aggregate")].iloc[0] if not df[(df["scope"]=="overall") & (df["period_label"]=="aggregate")].empty else None
+
+if agg_row is not None:
+    # Extract data for summary metrics
+    total_requests = int(agg_row.get("requests") or 0)
+    total_fail = int(agg_row.get("fail_count") or 0)
+    start_time_val = agg_row.get("period_start")
+    end_time_val = agg_row.get("period_end")
+    duration_sec = (end_time_val - start_time_val).total_seconds() if start_time_val and end_time_val else 0
+
+    total_bytes_received = agg_row.get("total_bytes_received", 0) or 0
+    total_vusers_created = agg_row.get("vusers_created", 0) or 0
+    total_vusers_completed = agg_row.get("vusers_completed", 0) or 0
+    
+    avg_bytes_per_request = total_bytes_received / total_requests if total_requests > 0 else 0
+    
+    # Format dates/times using the requested format (e.g., 8/24/2025, 1:05:03 AM)
+    # The %#m/%#d/%Y format removes leading zeros from month/day where available (for cross-platform consistency in Streamlit)
+    start_time_str = start_time_val.strftime("%#m/%#d/%Y, %#I:%M:%S %p") if start_time_val else "N/A"
+    end_time_str = end_time_val.strftime("%#m/%#d/%Y, %#I:%M:%S %p") if end_time_val else "N/A"
+
+    # Use columns for layout: Detailed Summary (wide) + Key Metrics (narrow)
+    summary_col, metric_col_1, metric_col_2 = st.columns([4, 1, 1])
+
+    with summary_col:
+        # Professional summary block using markdown and f-strings
+        st.markdown(f"""
+        <div style='background-color: #f0f2f6; padding: 20px; border-radius: 8px; border-left: 5px solid #1f77b4; font-family: Inter, sans-serif;'>
+            <h5 style='margin-top: 0; color: #1f77b4; font-weight: 600;'>Test Summary</h5>
+            <div style='display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; font-size: 14px;'>
+                <div><strong>Test Run Start (UTC):</strong> {start_time_str}</div>
+                <div><strong>Total Requests:</strong> {total_requests:,.0f}</div>
+                <div><strong>Test Run End (UTC):</strong> {end_time_str}</div>
+                <div><strong>Total Errors:</strong> {total_fail:,.0f}</div>
+                <div><strong>Test Duration:</strong> {duration_sec:,.2f} sec</div>
+                <div><strong>Total Bytes Received:</strong> {total_bytes_received:,.0f}</div>
+                <div><strong>Total Users Created:</strong> {total_vusers_created:,.0f}</div>
+                <div><strong>Avg Bytes/Request:</strong> {avg_bytes_per_request:,.2f}</div>
+                <div><strong>Total Users Completed:</strong> {total_vusers_completed:,.0f}</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with metric_col_1:
+        st.metric("Total Requests", f"{total_requests:,}")
+    with metric_col_2:
+        st.metric("Total Errors", f"{total_fail:,}") 
+
+else:
+    st.write("No aggregate row available in report.")
+
+
+# --- Dashboard Metrics and Tables ---
+
+# Request Summary Table - Uses df_endpoint_view
+st.subheader("Request Summary (Aggregated per Endpoint in Filtered Window)")
+if df_endpoint_view.empty:
+    st.write("No data in selected range/scope.")
+else:
+    # compute aggregated stats per scope in the filtered window
+    agg = df_endpoint_view.groupby("scope").agg(
+        # Requests are summed up using the 'requests' column, which is populated correctly in build_dataframe
+        total_requests=pd.NamedAgg("requests", "sum"),
+        total_fail=pd.NamedAgg("fail_count", "sum"),
+        mean_rt_ms=pd.NamedAgg("mean_rt_ms", "mean"),
+        max_rt_ms=pd.NamedAgg("max_rt_ms", "max"),
+        p90_ms=pd.NamedAgg("p90_ms", "mean"),
+        p95_ms=pd.NamedAgg("p95_ms", "mean"),
+        hits_per_sec=pd.NamedAgg("hits_per_sec", "mean"),
+    ).reset_index()
+    agg["error_pct"] = (agg["total_fail"].fillna(0) / agg["total_requests"].replace(0, np.nan)).fillna(0) * 100
+
+    # Clean up column names for display
+    agg.rename(columns={
+        "total_requests": "Total Requests",
+        "total_fail": "Total Failures",
+        "hits_per_sec": "Avg Hits/Sec",
+        "mean_rt_ms": "Avg Mean RT (ms)",
+        "p90_ms": "Avg P90 RT (ms)",
+        "p95_ms": "Avg P95 RT (ms)",
+        "max_rt_ms": "Max RT (ms)",
+        "error_pct": "Error %"
+    }, inplace=True)
+
+    st.dataframe(agg.style.format({
+        "Avg Mean RT (ms)": "{:.2f}",
+        "Max RT (ms)": "{:.2f}",
+        "Avg P90 RT (ms)": "{:.2f}",
+        "Avg P95 RT (ms)": "{:.2f}",
+        "Avg Hits/Sec": "{:.2f}",
+        "Error %": "{:.2f}%"
+    }), height=300, use_container_width=True)
+
+    csv = agg.to_csv(index=False).encode("utf-8")
+    st.download_button("Download summary CSV", data=csv, file_name="artillery_summary_filtered.csv", mime="text/csv")
+
+# Statistics Table (detailed) - Uses df_endpoint_view
+st.subheader("Statistics Table (Detailed Buckets)")
+st.caption("Note: Success/Fail counts for endpoints are not provided per bucket by Artillery. Only endpoint-specific response time metrics are displayed here.")
+if df_endpoint_view.empty:
+    st.write("No data to display.")
+else:
+    st.dataframe(df_endpoint_view[["period_start","scope","requests","fail_count","hits_per_sec","mean_rt_ms","p90_ms","p95_ms","max_rt_ms"]].sort_values(["period_start","scope"]), height=350, use_container_width=True)
+
+# --- Plotly Charts Area ---
+st.subheader("Time Series Charts")
+
+# Note: df_overall only contains 'overall' scope rows from the filtered data
+df_overall = df_filtered[df_filtered["scope"]=="overall"].copy()
+
+# Row 1: Hits/sec and Mean RT
+chart_col1, chart_col2 = st.columns(2)
+
+with chart_col1:
+    st.markdown("##### Overall Hits/sec over time")
+    if not df_overall.empty and df_overall["hits_per_sec"].notna().any():
+        chart_df = df_overall[["period_start","hits_per_sec"]].dropna()
+        # Apply scaling based on sidebar input
+        steady_pct = st.sidebar.slider("Hits/sec Scale (%)", 0, 100, 100, help="Scales down Hits/sec chart to manage visual peaks.", key="hits_scale")
+
+        chart_df["hits_scaled"] = chart_df["hits_per_sec"] * (steady_pct/100.0)
+
+        fig_hits = px.line(
+            chart_df,
+            x="period_start",
+            y="hits_scaled",
+            markers=True,
+            color_discrete_sequence=px.colors.qualitative.D3,
+        )
+        fig_hits.update_layout(
+            xaxis_title="Time (UTC)", 
+            yaxis_title=f"Hits/sec (Scaled by {steady_pct}%)",
+            hovermode="x unified",
+            margin=dict(t=50, l=10, r=10, b=10)
+        )
+        st.plotly_chart(fig_hits, use_container_width=True)
+    else:
+        st.info("No overall hits/sec data in selection.")
+
+with chart_col2:
+    st.markdown("##### Mean Response Time (ms) over time (Per Endpoint)")
+    # Filter out 'overall' scope to avoid confusing comparison line
+    df_rt_time_series = df_filtered[(df_filtered["mean_rt_ms"].notna()) & (df_filtered["scope"] != "overall")].copy()
+    
+    if not df_rt_time_series.empty:
+        fig_rt = px.line(
+            df_rt_time_series,
+            x="period_start",
+            y="mean_rt_ms",
+            color="scope", # Differentiate scopes by color
+            markers=True,
+            color_discrete_sequence=px.colors.qualitative.Plotly,
+        )
+        fig_rt.update_layout(
+            xaxis_title="Time (UTC)", 
+            yaxis_title="Mean RT (ms)",
+            hovermode="x unified",
+            margin=dict(t=50, l=10, r=10, b=10)
+        )
+        st.plotly_chart(fig_rt, use_container_width=True)
+    else:
+        st.info("No mean response time data for selected endpoints.")
+
+# Row 2: P90 RT and Pass/Fail Count
+chart_col3, chart_col4 = st.columns(2)
+
+with chart_col3:
+    st.markdown("##### P90 Response Time (ms) over time (Per Endpoint)")
+    # Filter out 'overall' scope to avoid confusing comparison line
+    df_p90_time_series = df_filtered[(df_filtered["p90_ms"].notna()) & (df_filtered["scope"] != "overall")].copy()
+    
+    if not df_p90_time_series.empty:
+        fig_p90 = px.line(
+            df_p90_time_series,
+            x="period_start",
+            y="p90_ms",
+            color="scope", # Differentiate scopes by color
+            markers=True,
+            color_discrete_sequence=px.colors.qualitative.Plotly,
+        )
+        fig_p90.update_layout(
+            xaxis_title="Time (UTC)", 
+            yaxis_title="P90 RT (ms)",
+            hovermode="x unified",
+            margin=dict(t=50, l=10, r=10, b=10)
+        )
+        st.plotly_chart(fig_p90, use_container_width=True)
+    else:
+        st.info("No P90 response time data for selected endpoints.")
+
+with chart_col4:
+    st.markdown("##### Overall Success vs Failure Count over time (Per Bucket)")
+    # Use the newly calculated bucket counts from the overall data
+    if not df_overall.empty and (df_overall["codes_200_bucket"].notna().any() or df_overall["fail_count_bucket"].notna().any()):
+        df_sf = df_overall[["period_start", "codes_200_bucket", "fail_count_bucket"]].copy()
+        df_sf.rename(columns={"codes_200_bucket": "Successes", "fail_count_bucket": "Failures"}, inplace=True)
+        
+        # Melt the DataFrame for plotting Successes and Failures as separate lines
+        df_sf_melt = df_sf.melt(
+            id_vars=["period_start"], 
+            value_vars=["Successes", "Failures"], 
+            var_name="Result", 
+            value_name="Count"
+        ).dropna(subset=['Count'])
+
+        fig_sf_time = px.line(
+            df_sf_melt,
+            x="period_start",
+            y="Count",
+            color="Result", 
+            markers=True,
+            color_discrete_map={"Successes": "green", "Failures": "red"},
+        )
+        fig_sf_time.update_layout(
+            xaxis_title="Time (UTC)", 
+            yaxis_title="Request Count",
+            hovermode="x unified",
+            margin=dict(t=50, l=10, r=10, b=10)
+        )
+        st.plotly_chart(fig_sf_time, use_container_width=True)
+    else:
+        st.info("No overall success/failure count data in selection.")
+
+
+st.markdown("---")
+st.subheader("Percentile Response Times per Endpoint (Aggregated)")
+# Uses df_endpoint_view
+if df_endpoint_view.empty:
+    st.write("No data.")
+else:
+    percentiles = df_endpoint_view.groupby("scope").agg(
+        avg_ms=pd.NamedAgg("mean_rt_ms","mean"),
+        p90_ms=pd.NamedAgg("p90_ms","mean"),
+        p95_ms=pd.NamedAgg("p95_ms","mean"),
+        p99_ms=pd.NamedAgg("max_rt_ms","max")
+    ).reset_index().fillna(0)
+
+    df_melted_perc = percentiles.melt(
+        id_vars=["scope"], 
+        value_vars=["avg_ms","p90_ms","p95_ms","p99_ms"], 
+        var_name="Metric", 
+        value_name="Milliseconds"
+    )
+
+    fig_perc = px.bar(
+        df_melted_perc,
+        x="scope",
+        y="Milliseconds",
+        color="Metric",
+        barmode="group",
+        color_discrete_map={
+            "avg_ms": "#4c78a8", "p90_ms": "#f58518", "p95_ms": "#e45756", "p99_ms": "#72b7b2"
+        },
+        height=500
+    )
+    fig_perc.update_layout(
+        xaxis_title="Scope/Endpoint", 
+        yaxis_title="Milliseconds", 
+        hovermode="closest",
+        legend_title_text="Percentile",
+        margin=dict(t=50, l=10, r=10, b=10)
+    )
+    st.plotly_chart(fig_perc, use_container_width=True)
+
+st.markdown("---")
+st.subheader("Success vs Failure Counts (per Endpoint)")
+# Uses df_endpoint_view
+if df_endpoint_view.empty:
+    st.write("No data.")
+else:
+    # This aggregation now correctly sums the 'requests' and 'fail_count' for endpoints
+    sf = df_endpoint_view.groupby("scope").agg(failures=pd.NamedAgg("fail_count","sum"), total_requests=pd.NamedAgg("requests","sum")).reset_index().fillna(0)
+    
+    # Calculate successes: total_requests - failures
+    sf["successes_calculated"] = sf["total_requests"] - sf["failures"]
+
+    df_melted_sf = sf.melt(
+        id_vars=["scope"], 
+        value_vars=["successes_calculated","failures"], 
+        var_name="Result", 
+        value_name="Count"
+    )
+    # Rename for display
+    df_melted_sf["Result"] = df_melted_sf["Result"].replace({"successes_calculated": "Successes", "failures": "Failures"})
+
+    fig_sf = px.bar(
+        df_melted_sf,
+        x="scope",
+        y="Count",
+        color="Result",
+        barmode="stack",
+        color_discrete_map={"Successes": "green", "Failures": "red"},
+        height=400
+    )
+    fig_sf.update_layout(
+        xaxis_title="Scope", 
+        yaxis_title="Count", 
+        hovermode="closest",
+        margin=dict(t=50, l=10, r=10, b=10)
+    )
+    st.plotly_chart(fig_sf, use_container_width=True)
+
+st.markdown("---")
+st.caption("Built from Artillery JSON. This dashboard utilizes Streamlit's session state for load control and Plotly for fully interactive visualizations.")
