@@ -1,0 +1,242 @@
+Requests per hour
+===================
+
+SELECT
+  TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  http_request.request_url IS NOT NULL
+  AND timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) AND CURRENT_TIMESTAMP()
+GROUP BY
+  hour, uri_path
+ORDER BY
+  hour, request_count DESC
+  
+  
+  
+==90th response time, avg
+
+SELECT
+  TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count,
+  AVG(IFNULL(http_request.latency.seconds, 0) + http_request.latency.nanos / 1e9) AS avg_latency_seconds,
+APPROX_QUANTILES(IFNULL(http_request.latency.seconds, 0) + http_request.latency.nanos / 1e9, 100)[OFFSET(90)] AS p90_latency_seconds
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  http_request.request_url IS NOT NULL
+  AND http_request.latency IS NOT NULL
+  AND timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) AND CURRENT_TIMESTAMP()
+GROUP BY
+  hour, uri_path
+ORDER BY
+  hour, request_count DESC
+
+
+--strip querystring or rest api values
+SELECT
+  TIMESTAMP_TRUNC(timestamp, HOUR) AS hour,
+  
+  -- Extract base URI path: take first path segment only
+  REGEXP_EXTRACT(
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)"), 
+  r"^(\/$|\/[a-zA-Z\-]+)"
+) AS base_uri_path,
+
+  COUNT(*) AS request_count,
+
+  AVG(
+    CASE 
+      WHEN http_request.latency IS NOT NULL THEN
+        COALESCE(http_request.latency.seconds, 0) + COALESCE(http_request.latency.nanos, 0) / 1e9
+      ELSE
+        NULL
+    END
+  ) AS avg_latency_seconds,
+
+  APPROX_QUANTILES(
+    CASE 
+      WHEN http_request.latency IS NOT NULL THEN
+        COALESCE(http_request.latency.seconds, 0) + COALESCE(http_request.latency.nanos, 0) / 1e9
+      ELSE
+        NULL
+    END, 100
+  )[OFFSET(90)] AS p90_latency_seconds
+
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  http_request.request_url IS NOT NULL
+  AND http_request.latency IS NOT NULL
+  AND timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) AND CURRENT_TIMESTAMP()
+GROUP BY
+  hour, base_uri_path
+ORDER BY
+  hour, request_count DESC
+
+
+--per minute
+SELECT
+  TIMESTAMP_TRUNC(timestamp, MINUTE) AS minute,
+  REGEXP_EXTRACT(
+    REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)"),
+    r"^(\/$|\/[a-zA-Z\-]+)"
+  ) AS base_uri_path,
+  COUNT(*) AS request_count,
+  AVG(IFNULL(http_request.latency.seconds, 0) + http_request.latency.nanos / 1e9) AS avg_latency_seconds,
+  APPROX_QUANTILES(IFNULL(http_request.latency.seconds, 0) + http_request.latency.nanos / 1e9, 100)[OFFSET(90)] AS p90_latency_seconds
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  http_request.request_url IS NOT NULL
+  AND http_request.latency IS NOT NULL
+  AND timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) AND CURRENT_TIMESTAMP()
+GROUP BY
+  minute, base_uri_path
+ORDER BY
+  minute, request_count DESC
+  
+==per day count of requests
+
+SELECT
+  DATE(timestamp) AS request_date,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND http_request.request_url IS NOT NULL
+  AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+GROUP BY
+  request_date,
+  uri_path
+ORDER BY
+  request_date,
+  request_count DESC
+
+
+=============
+
+per hour count = ==
+
+
+SELECT
+  TIMESTAMP_TRUNC(timestamp, HOUR) AS request_hour,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND http_request.request_url IS NOT NULL
+  AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+GROUP BY
+  request_hour,
+  uri_path
+ORDER BY
+  request_hour,
+  request_count DESC
+
+
+==
+
+per minute filter
+
+
+SELECT
+  TIMESTAMP_TRUNC(timestamp, MINUTE) AS request_minute,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND http_request.request_url IS NOT NULL
+  AND REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") IN ('/about', '/contact', '/products')
+  AND timestamp BETWEEN TIMESTAMP('2025-07-27 00:00:00 UTC') AND TIMESTAMP('2025-07-28 00:00:00 UTC')
+GROUP BY
+  request_minute,
+  uri_path
+ORDER BY
+  request_minute,
+  request_count DESC
+  
+  
+==
+
+per ten minutes
+
+SELECT
+  TIMESTAMP_SECONDS(
+    DIV(UNIX_SECONDS(timestamp), 600) * 600
+  ) AS request_10min,
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND http_request.request_url IS NOT NULL
+  AND REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") NOT IN ('/about', '/contact', '/products')
+  AND timestamp BETWEEN TIMESTAMP('2025-07-26 00:00:00 UTC') AND TIMESTAMP('2025-07-28 00:00:00 UTC')
+GROUP BY
+  request_10min,
+  uri_path
+ORDER BY
+  request_10min,
+  request_count DESC
+  
+  ==
+  
+  
+  ===
+  
+  without rest api bvalues or quesry string only base :
+  
+  SELECT
+  TIMESTAMP_SECONDS(DIV(UNIX_SECONDS(timestamp), 600) * 600) AS request_10min,
+  CONCAT('/', SPLIT(SPLIT(REGEXP_REPLACE(http_request.request_url, r'https?://[^/]+', ''), '?')[SAFE_OFFSET(0)], '/')[SAFE_OFFSET(1)]) AS base_uri,
+  COUNT(*) AS request_count
+FROM
+  `web-app-lb-demo.global._Default._Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND http_request.request_url IS NOT NULL
+  AND CONCAT('/', SPLIT(SPLIT(REGEXP_REPLACE(http_request.request_url, r'https?://[^/]+', ''), '?')[SAFE_OFFSET(0)], '/')[SAFE_OFFSET(1)]) NOT IN ('/about', '/contact', '/products')
+  AND timestamp BETWEEN TIMESTAMP('2025-07-26 00:00:00 UTC') AND TIMESTAMP('2025-07-28 00:00:00 UTC')
+GROUP BY
+  request_10min,
+  base_uri
+ORDER BY
+  request_10min,
+  request_count DESC
+  
+  
+  ==
+  
+  
+
+
+
+===================
+
+
+SELECT
+  REGEXP_EXTRACT(http_request.request_url, r"https?://[^/]+(/[^?]*)") AS uri_path,
+  FORMAT_TIMESTAMP('%Y-%m-%d %H:00:00', timestamp) AS hour_bucket,
+  COUNT(*) AS request_count
+FROM
+  `projects/web-app-lb-demo/locations/global/buckets/_Default/views/_Default`
+WHERE
+  resource.type = 'http_load_balancer'
+  AND JSON_VALUE(json_payload, '$.@type') = 'type.googleapis.com/google.cloud.loadbalancing.type.LoadBalancerLogEntry'
+  AND http_request.request_url IS NOT NULL
+  AND timestamp BETWEEN TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY) AND CURRENT_TIMESTAMP()
+GROUP BY uri_path, hour_bucket
+QUALIFY RANK() OVER (PARTITION BY uri_path ORDER BY request_count DESC) = 1
+ORDER BY request_count DESC;
