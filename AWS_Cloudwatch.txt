@@ -1,0 +1,306 @@
+
+fields @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^\s"]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/(?<hostname>[^\/]+)(?<path>\/[^\s"]*)/
+| parse path /^\/(?<segment1>[^\/]+)\/?(?<segment2>[^\/]*)/
+| stats count() as RequestCount by hostname, segment1, segment2, method
+| sort RequestCount desc
+| limit 50
+
+--
+
+fields @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^\s"]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/(?<hostname>[^\/]+)(?<path>[^\s"]*)/
+| parse path /^\/(?<segment1>[^\/?]+)\/?(?<segment2>[^\/?]*)/
+| stats count() as RequestCount by hostname, segment1, segment2, method
+| sort RequestCount desc
+| limit 50
+
+
+--
+==Cleanest version
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/  
+| parse clean_path "/api1/*" as api1_id
+| parse clean_path "/api2/prod/*" as api2_id
+| filter hostname like /elb\.amazonaws\.com/ and method="POST" #"my-sta-loadb-imgux0uoaeva-1039282340.us-east-1.elb.amazonaws.com:80"
+| filter method in ["POST", "GET"]
+| stats count(*) as RequestCount by hostname, clean_path, method, api1_id, api2_id, bin(1h) as interval
+| sort interval desc
+| limit 50
+
+
+--Alternate if format differs
+fields @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^ ]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/(?<hostname>[^\/]+)(?<path>\/[^\s"]*)/
+| stats count() as RequestCount by hostname, path, method
+| sort RequestCount desc
+| limit 50
+
+
+
+===================
+
+===Request count and Response time metrics 
+fields @message
+| parse @message /http \S+ \S+ \S+ \S+ (?<request_processing_time>[\d\.]+) (?<target_processing_time>[\d\.]+) (?<response_processing_time>[\d\.]+)/ 
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/
+| parse clean_path "/api1/*" as api1_id
+| parse clean_path "/api2/prod/*" as api2_id
+| stats
+    count(*) as RequestCount,
+    avg(target_processing_time) as AvgResponseTimeSeconds,
+    pct(target_processing_time, 90) as P90ResponseTimeSeconds
+  by hostname, clean_path, method, api1_id, api2_id
+| sort RequestCount desc
+| limit 50
+
+
+
+----Alternative:
+
+fields @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^ ]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/(?<hostname>[^\/]+)(?<path>\/[^\s"]*)/
+| parse @message / \d+\.\d+ (?<target_time>\d+\.\d+) \d+\.\d+ /
+| stats 
+    count(*) as RequestCount,
+    avg(target_time) as AvgTargetTime,
+    pct(target_time, 90) as P90TargetTime
+  by method, path, hostname
+| sort RequestCount desc
+| limit 50
+
+
+
+==================
+
+Peak overall hour usae - filter on UI
+
+fields @timestamp, @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/
+| stats count() as RequestCount by bin(1h)
+| sort RequestCount desc
+| limit 10
+
+--aletrnative
+fields @timestamp, @message
+| filter @message like /http/
+| stats count(*) as RequestCount by bin(1h)
+| sort RequestCount desc
+| limit 10
+
+
+===============
+
+URI specific or filter even ===
+
+fields @timestamp, @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/
+| filter clean_path like "/api/submit"
+| stats count() as RequestCount by bin(1h), clean_path
+| sort RequestCount desc
+| limit 50
+
+
+--alternative
+
+fields @timestamp, @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^ ]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/[^\/]+(?<path>\/[^\s"]*)/
+| filter path like /\/api\/v1\/cart/
+| stats count(*) as RequestCount by bin(1h)
+| sort RequestCount desc
+| limit 10
+
+
+
+==============================
+
+
+Error count per page per hour = =================================
+
+fields @timestamp, @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/
+| parse @message / (?<status_code>\d{3}) /
+| filter status_code >= 400
+| stats count() as ErrorCount by clean_path, bin(1h)
+| sort ErrorCount desc
+| limit 20
+
+--alternative 
+
+fields @timestamp, @message
+| filter @message like /http/
+| parse @message /"(?<method>[A-Z]+) (?<url>https?:\/\/[^ ]+) (?<protocol>HTTP\/[0-9.]+)"/
+| parse url /^https?:\/\/[^\/]+(?<path>\/[^\s"]*)/
+| parse @message / (?<elb_status>\d{3}) (?<target_status>\d{3}) /
+| filter elb_status like /^4/ or elb_status like /^5/
+| stats count(*) as ErrorCount by bin(1h), path
+| sort ErrorCount desc
+
+
+
+==CLient ip distribution ---
+
+fields @message
+| filter @message like /http/
+| parse @message /(?<client_ip>\d{1,3}(\.\d{1,3}){3}):\d+/ 
+| stats count() as RequestCount by client_ip
+| sort RequestCount desc
+| limit 50
+
+fields @message
+| filter @message like /http/
+| parse @message /(?<client_ip>\d{1,3}(\.\d{1,3}){3}):\d+/
+| filter client_ip != "" and client_ip != "-"
+| stats count() as RequestCount by client_ip
+| sort RequestCount desc
+| limit 50
+
+
+
+
+---Alternate generic 
+fields @timestamp, @message
+| parse @message / (?<client_ip>\d{1,3}(?:\.\d{1,3}){3}):\d+ /
+| filter @message like /http/ or @message like /https/
+| filter client_ip != "" and client_ip != "-"
+| stats count(*) as RequestCount by client_ip
+| sort RequestCount desc
+| limit 100
+
+
+*************************************************************
+
+
+ROUGH QUERIES TO PLAY
+==========================
+fields @message
+| parse @message '"* * *"' as http_method, full_url, protocol
+| parse full_url "http://*/*" as hostname, uri_path
+| stats count() as request_count by uri_path
+| sort request_count desc
+| limit 100
+
+
+fields @message
+| parse @message '"* * *"' as http_method, full_url, protocol
+| filter @message like /HTTP/ 
+| parse full_url "http://*/*" as hostname, uri_path
+| stats count(*) as RequestCount by bin(1m), uri_path
+
+
+fields @message
+| parse @message '"* * *"' as http_method, full_url, protocol
+| filter @message like /HTTP/ 
+| parse full_url "http://*/*" as hostname, uri_path
+| stats count(*) as RequestCount by bin(1m), uri_path
+| sort RequestCount desc
+
+
+filter @message like /HTTP/ 
+| stats count(*) as RequestCount by bin(1m)
+
+
+fields @message
+| parse @message '"* * *"' as http_method, full_url, protocol
+| parse full_url "http://*/*" as hostname, uri_path
+| stats count(*) as requestCount by bin(1m), uri_path
+| sort requestCount desc
+
+==working but with hostnames
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| parse full_url /(?<clean_url>[^?;&]*)/
+| parse clean_url "/api1/*" as api1_id
+| parse clean_url "/api2/prod/*" as api2_id
+| filter clean_url like /^http/
+| stats count(*) as RequestCount by clean_url, api1_id, api2_id
+| sort RequestCount desc
+
+
+
+===uri only but no grouping
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| parse full_url /^https?:\/\/[^\/]+(?<uri_path>\/.*)$/ 
+| filter full_url like /^http/
+| stats count() as requestCount by uri_path
+| sort requestCount desc
+| limit 20
+
+
+===url only grouping 
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/[^\/]+(?<full_path>\/[^\s]*)$/ 
+| parse full_path /(?<clean_url>[^?;&]*)/
+| parse clean_url "/api1/*" as api1_id
+| parse clean_url "/api2/prod/*" as api2_id
+| stats count(*) as RequestCount by clean_url, api1_id, api2_id
+| sort RequestCount desc
+| limit 20
+
+
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/[^\/]+(?<uri>\/[^\s?"]*)/
+| parse uri "/api1/*" as api1_id
+| parse uri "/api2/prod/*" as api2_id
+| parse uri "/api3/foo/*" as api3_id
+| stats count(*) as RequestCount by uri, api1_id, api2_id, api3_id
+| sort RequestCount desc
+| limit 20
+
+
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<uri>\/[^\s?"]*)/
+| parse uri "/api1/*" as api1_id
+| parse uri "/api2/prod/*" as api2_id
+| stats count(*) as RequestCount,
+         latest(api1_id) as api1_id1,
+         latest(api2_id) as api2_id1
+    by hostname, uri, method
+| sort RequestCount desc
+| limit 50
+
+
+working ==
+fields @message
+| parse @message '"* * *"' as method, full_url, protocol
+| filter full_url like /^http/
+| parse full_url /^https?:\/\/(?<hostname>[^\/]+)(?<full_path>\/[^\s"]*)/
+| parse full_path /(?<clean_path>[^?;#]*)/  
+| parse clean_path "/api1/*" as api1_id
+| parse clean_path "/api2/prod/*" as api2_id
+| stats count(*) as RequestCount by hostname, clean_path, method, api1_id, api2_id
+| sort RequestCount desc
+| limit 50
+
