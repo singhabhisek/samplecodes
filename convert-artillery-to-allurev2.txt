@@ -1,0 +1,729 @@
+const fs = require('fs');
+const path = require('path');
+const { v4: uuidv4 } = require('uuid');
+
+// --- Configuration ---
+const artilleryFile = 'json-report-tc3zt_gpxw7zt8de4frh5g9ejbdxfhar65n_8yam.json';
+const slaFile = 'sla.json';
+const outputDir = './allure-results';
+const runId = process.argv[2] || `Run_${Date.now()}`;
+const defaultSLA = { p90: 1000, minCount: 100 };
+
+// ** NEW FEATURE: Time Filtering Configuration (in seconds) **
+const FILTER_START_SEC = -1; 
+const FILTER_END_SEC = -1; 
+
+// ** NEW FEATURE: Chart Aggregation **
+// Set to 1 for raw granularity (default Artillery). 
+// Set to N to combine N intervals (e.g., 6 = 60s/1 minute if base is 10s).
+const CHART_AGGREGATION_FACTOR = 1; // <-- SET YOUR AGGREGATION FACTOR HERE (e.g., 10 for 100s buckets)
+
+// ** NEW FEATURE: Chart Visibility Toggle Configuration **
+const CHART_TOGGLE_CONFIG = {
+    'chart-rps': true,      
+    'chart-avg': true,      
+    'chart-p90': true,      
+    'chart-p95': false,     
+    'chart-p99': false,     
+    'chart-trx': true       
+};
+
+// --- Ensure directories ---
+const attachmentsDir = path.join(outputDir, 'attachments');
+const widgetDir = path.join(outputDir, 'widgets', 'performance-widget');
+[outputDir, attachmentsDir, widgetDir].forEach(dir => {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+});
+
+// --- Load Artillery & SLA ---
+if (!fs.existsSync(artilleryFile)) {
+  console.error("❌ Artillery report not found!");
+  process.exit(1);
+}
+const report = JSON.parse(fs.readFileSync(artilleryFile, 'utf8'));
+const slaConfig = fs.existsSync(slaFile) ? JSON.parse(fs.readFileSync(slaFile, 'utf8')) : {};
+const intervals = report.intermediate || [];
+const aggregate = report.aggregate || {};
+
+const ENDPOINT_CODE_REGEX = /plugins\.metrics-by-endpoint\.(.*?)\/\.codes\.(\d+)$/;
+
+// Helper function to aggregate metrics (min, max, mean, percentiles)
+function aggregateMetric(allMetrics) {
+  if (!allMetrics || allMetrics.length === 0) return {};
+  
+  const totalCount = allMetrics.reduce((sum, m) => sum + (m.count || 0), 0);
+  const totalSum = allMetrics.reduce((sum, m) => sum + (m.mean * m.count || 0), 0);
+  const mean = totalCount > 0 ? totalSum / totalCount : 0; 
+  
+  const min = Math.min(...allMetrics.map(m => m.min).filter(n => typeof n === 'number' && n > 0)); 
+  const max = Math.max(...allMetrics.map(m => m.max).filter(n => typeof n === 'number'));
+
+  const percentiles = ['p50', 'p75', 'p90', 'p95', 'p99'];
+  const aggPercentiles = {};
+  percentiles.forEach(p => {
+    // Note: This takes the max percentile across all aggregated intervals, a common approach.
+    aggPercentiles[p] = Math.max(...allMetrics.map(m => m[p] || 0)); 
+  });
+
+  return { min, max, mean, count: totalCount, ...aggPercentiles };
+}
+
+
+// --- NEW: Downsampling/Aggregation Function ---
+/**
+ * Downsamples a numeric array by combining 'factor' number of elements.
+ * @param {Array<number>} data - The raw timeline array.
+ * @param {number} factor - The number of intervals to combine (CHART_AGGREGATION_FACTOR).
+ * @param {('avg'|'sum')} type - The aggregation type.
+ * @returns {Array<number>} The downsampled array.
+ */
+function downsampleTimeline(data, factor, type = 'avg') {
+    if (factor <= 1) return data;
+    const newArray = [];
+    for (let i = 0; i < data.length; i += factor) {
+        let sum = 0;
+        let count = 0;
+        for (let j = 0; j < factor && (i + j) < data.length; j++) {
+            sum += data[i + j];
+            count++;
+        }
+        if (count > 0) {
+            if (type === 'avg') {
+                newArray.push(sum / count);
+            } else if (type === 'sum') {
+                newArray.push(sum);
+            }
+        }
+    }
+    return newArray;
+}
+// --- END NEW: Downsampling/Aggregation Function ---
+
+
+// --- Data Aggregation and Pre-filtering (Largely Unchanged) ---
+
+const endpointMetrics = {}; 
+const endpointCodes = {};   
+const allEndpoints = new Set();
+const allStatusCodes = new Set(); 
+
+let filteredIntervals = intervals;
+let firstTimestamp = intervals.length > 0 ? intervals[0].firstMetricAt || intervals[0].firstCounterAt : 0;
+let initialTimeOffset = 0; 
+
+// Apply Time Filtering
+if (FILTER_START_SEC !== -1 || FILTER_END_SEC !== -1) {
+    // ... (Filter logic remains the same)
+    let startIndex = 0;
+    let endIndex = intervals.length;
+
+    if (FILTER_START_SEC > 0) {
+        startIndex = intervals.findIndex(i => ((i.firstMetricAt || i.firstCounterAt) - firstTimestamp) / 1000 >= FILTER_START_SEC);
+        if (startIndex === -1) startIndex = intervals.length; 
+        if (startIndex > 0) {
+            initialTimeOffset = (intervals[startIndex].firstMetricAt || intervals[startIndex].firstCounterAt) - firstTimestamp;
+        }
+    }
+
+    if (FILTER_END_SEC !== -1) {
+        let tempEndIndex = intervals.findIndex(i => ((i.firstMetricAt || i.firstCounterAt) - firstTimestamp) / 1000 > FILTER_END_SEC);
+        endIndex = (tempEndIndex !== -1) ? tempEndIndex : intervals.length;
+    }
+
+    filteredIntervals = intervals.slice(startIndex, endIndex);
+
+    if (filteredIntervals.length === 0 && intervals.length > 0) {
+        console.warn("⚠️ Warning: Time filter resulted in zero intervals. Displaying full run for data aggregation, but charts will respect filter if re-enabled.");
+        filteredIntervals = intervals;
+    }
+}
+
+// Recalculate First Timestamp based on filtered set
+if (filteredIntervals.length > 0) {
+    firstTimestamp = filteredIntervals[0].firstMetricAt || filteredIntervals[0].firstCounterAt;
+}
+
+
+// Calculate Base Elapsed Seconds for X-axis
+const BASE_ELAPSED_SECONDS = filteredIntervals.map(i => {
+    const timestamp = i.firstMetricAt || i.firstCounterAt;
+    return ((timestamp - firstTimestamp) / 1000).toFixed(2); 
+});
+
+// Calculate Total Request Rate (RPS) timeline
+const BASE_TOTAL_RPS_TIMELINE = filteredIntervals.map(i => i.rates && i.rates['http.request_rate'] || 0);
+let totalTransactions = 0;
+
+filteredIntervals.forEach(interval => {
+  const summaries = interval.summaries || {};
+  const counters = interval.counters || {};
+  
+  const durationMs = (interval.lastCounterAt || 0) - (interval.firstCounterAt || 0);
+  const durationSec = durationMs > 0 ? durationMs / 1000 : 1; 
+
+  // 1. Process Summaries (Response Times)
+  Object.keys(summaries)
+    .filter(k => k.startsWith('plugins.metrics-by-endpoint.response_time.'))
+    .forEach(key => {
+      const endpoint = key.replace('plugins.metrics-by-endpoint.response_time.', '');
+      allEndpoints.add(endpoint);
+      if (!endpointMetrics[endpoint]) {
+        endpointMetrics[endpoint] = { responseTimes: [], rawData: [], rpsTimeline: [] };
+      }
+
+      const summary = summaries[key];
+      const totalCount = summary.count || 0;
+      const mean = summary.mean || 0;
+      
+      const m = endpointMetrics[endpoint];
+      m.responseTimes.push(summary); 
+      
+      const rps = totalCount / durationSec;
+
+      m.rpsTimeline.push(rps); 
+      
+      m.rawData.push({ 
+        interval: interval.firstMetricAt || interval.firstCounterAt, 
+        count: totalCount, 
+        mean, 
+        p90: summary.p90 || 0, 
+        p95: summary.p95 || 0, 
+        p99: summary.p99 || 0 
+      });
+    });
+
+  // 2. Process Counters (Status Codes)
+  Object.keys(counters)
+    .filter(k => k.startsWith('plugins.metrics-by-endpoint.'))
+    .forEach(key => {
+      const match = key.match(ENDPOINT_CODE_REGEX);
+      
+      if (match) {
+        const endpoint = match[1] + '/'; 
+        const code = match[2];
+        const count = counters[key];
+        allStatusCodes.add(code);
+
+        allEndpoints.add(endpoint);
+        if (!endpointCodes[endpoint]) endpointCodes[endpoint] = {};
+        if (!endpointCodes[endpoint][code]) endpointCodes[endpoint][code] = [];
+        
+        endpointCodes[endpoint][code].push(count);
+      }
+    });
+
+  totalTransactions += interval.counters['http.requests'] || 0;
+});
+
+// --- Final Aggregation and Padding ---
+const finalEndpointMetrics = {}; 
+allEndpoints.forEach(endpoint => {
+  const rtMetrics = endpointMetrics[endpoint] || { responseTimes: [], rawData: [], rpsTimeline: [] };
+  const aggSummary = aggregateMetric(rtMetrics.responseTimes);
+  
+  const endpointIntervalCodes = endpointCodes[endpoint] || {};
+  const endpointAggCodes = {};
+  
+  const paddedCodes = {};
+  allStatusCodes.forEach(code => {
+      const intervalCounts = endpointIntervalCodes[code] || [];
+      const startPadding = BASE_ELAPSED_SECONDS.length - intervalCounts.length;
+      
+      // Ensure codes timeline has padded zeros at the start for alignment
+      paddedCodes[code] = [...Array(startPadding).fill(0), ...intervalCounts];
+      
+      endpointAggCodes[code] = intervalCounts.reduce((sum, count) => sum + count, 0);
+  });
+  
+  const totalCount = Object.values(endpointAggCodes).reduce((sum, count) => sum + count, 0);
+  
+  const passCount = Object.keys(endpointAggCodes)
+    .filter(code => code.match(/^2\d{2}$/))
+    .reduce((sum, code) => sum + endpointAggCodes[code], 0); 
+    
+  const failCount = totalCount - passCount;
+
+  finalEndpointMetrics[endpoint] = {
+    ...aggSummary,
+    totalCount: totalCount,
+    passCount: passCount,
+    failCount: failCount,
+    codes: endpointAggCodes, 
+    codesTimeline: paddedCodes, 
+    rpsTimeline: rtMetrics.rpsTimeline, 
+    rawData: rtMetrics.rawData
+  };
+});
+
+
+// --- NEW: Apply Aggregation Factor to All Timeline Data ---
+
+// 1. Calculate new Elapsed Seconds (X-Axis)
+const ELAPSED_SECONDS = downsampleTimeline(
+    BASE_ELAPSED_SECONDS.map(Number), 
+    CHART_AGGREGATION_FACTOR, 
+    'avg' // The time marker should be the average time of the bucket
+).map(t => t.toFixed(2));
+
+// 2. Aggregate Total RPS
+const TOTAL_RPS_TIMELINE = downsampleTimeline(
+    BASE_TOTAL_RPS_TIMELINE.map(Number), 
+    CHART_AGGREGATION_FACTOR, 
+    'avg'
+);
+
+// 3. Aggregate Endpoint Timelines
+const AGGREGATED_TIMELINE_DATA = {};
+Object.entries(finalEndpointMetrics).forEach(([ep, m]) => {
+    AGGREGATED_TIMELINE_DATA[ep] = {
+        // Response times and RPS are averaged
+        avg: downsampleTimeline(m.rawData.map(r => r.mean), CHART_AGGREGATION_FACTOR, 'avg'),
+        p90: downsampleTimeline(m.rawData.map(r => r.p90), CHART_AGGREGATION_FACTOR, 'avg'),
+        p95: downsampleTimeline(m.rawData.map(r => r.p95), CHART_AGGREGATION_FACTOR, 'avg'),
+        p99: downsampleTimeline(m.rawData.map(r => r.p99), CHART_AGGREGATION_FACTOR, 'avg'),
+        rps: downsampleTimeline(m.rpsTimeline.map(Number), CHART_AGGREGATION_FACTOR, 'avg'),
+        
+        // Transaction counts are summed
+        trx_count: downsampleTimeline(m.rawData.map(r => r.count), CHART_AGGREGATION_FACTOR, 'sum'),
+        
+        // Status code counts are summed
+        codes: Object.fromEntries(
+            Object.entries(m.codesTimeline).map(([code, timeline]) => [
+                code, 
+                downsampleTimeline(timeline, CHART_AGGREGATION_FACTOR, 'sum')
+            ])
+        )
+    };
+});
+// --- END NEW: Apply Aggregation Factor ---
+
+
+// 5. Overall Metrics
+const startTime = filteredIntervals.length > 0 ? new Date(filteredIntervals[0].firstMetricAt || filteredIntervals[0].firstCounterAt).toLocaleString() : 'N/A';
+const endTime = filteredIntervals.length > 0 ? new Date(Math.max(...filteredIntervals.map(i => i.lastCounterAt))).toLocaleString() : 'N/A';
+
+
+// --- Save endpoint tests (Uses finalEndpointMetrics, unchanged) ---
+function saveEndpointTest(endpoint, metrics) {
+    // ... (logic remains the same)
+    const meanResp = metrics.mean || 0;
+    const overallP90 = metrics.p90 || 0;
+    const overallP95 = metrics.p95 || 0;
+    const sla = slaConfig[endpoint] || defaultSLA;
+    const status = (overallP90 > sla.p90 || metrics.totalCount < sla.minCount) ? 'failed' : 'passed';
+  
+    const testResult = {
+      uuid: uuidv4(),
+      name: endpoint,
+      fullName: `${runId}.${endpoint}`,
+      status,
+      stage: "finished",
+      labels: [{ name: "suite", value: runId }],
+      parameters: [
+        { name: "Total Requests", value: metrics.totalCount },
+        { name: "Pass Count", value: metrics.passCount },
+        { name: "Fail Count", value: metrics.failCount },
+        { name: "Avg Response Time (ms)", value: meanResp.toFixed(2) },
+        { name: "Min Response Time (ms)", value: metrics.min || 'N/A' },
+        { name: "Max Response Time (ms)", value: metrics.max || 'N/A' },
+        { name: "P90 (ms)", value: overallP90 },
+        { name: "P95 (ms)", value: overallP95 },
+        { name: "P99 (ms)", value: metrics.p99 || 'N/A' }
+      ],
+      attachments: [
+        {
+          name: "Raw Endpoint Data",
+          type: "application/json",
+          source: `attachments/${runId}_${endpoint.replace(/\W/g,'_')}.json`
+        }
+      ]
+    };
+  
+    fs.writeFileSync(path.join(outputDir, `${testResult.uuid}-result.json`), JSON.stringify(testResult, null, 2));
+    fs.writeFileSync(path.join(attachmentsDir, `${runId}_${endpoint.replace(/\W/g,'_')}.json`), JSON.stringify(metrics.rawData, null, 2));
+    console.log(`✅ Endpoint test saved: ${endpoint} (${status})`);
+}
+Object.keys(finalEndpointMetrics).forEach(ep => saveEndpointTest(ep, finalEndpointMetrics[ep]));
+
+
+// --- HTML generation helpers for tables (Unchanged) ---
+// ... (summaryTableHtml and errorTableHtml logic remains the same)
+
+const summaryTableHtml = `
+<table class="table table-striped table-bordered">
+  <thead class="table-dark">
+    <tr>
+      <th>Transaction</th>
+      <th>Count</th>
+      <th>Pass Count</th>
+      <th>Fail Count</th>
+      <th>Avg (ms)</th>
+      <th>Min (ms)</th>
+      <th>Max (ms)</th>
+      <th>P90</th>
+      <th>P95</th>
+      <th>P99</th>
+    </tr>
+  </thead>
+  <tbody>
+    ${Object.keys(finalEndpointMetrics).sort().map(ep => {
+      const m = finalEndpointMetrics[ep];
+      return `
+        <tr>
+          <td style="text-align:left;">${ep}</td>
+          <td>${m.totalCount}</td>
+          <td>${m.passCount}</td>
+          <td>${m.failCount}</td>
+          <td>${(m.mean || 0).toFixed(2)}</td>
+          <td>${m.min || 'N/A'}</td>
+          <td>${m.max || 'N/A'}</td>
+          <td>${m.p90 || 'N/A'}</td>
+          <td>${m.p95 || 'N/A'}</td>
+          <td>${m.p99 || 'N/A'}</td>
+        </tr>
+      `;
+    }).join('')}
+  </tbody>
+</table>
+`;
+
+const endpointsWithErrors = Object.keys(finalEndpointMetrics).filter(ep => finalEndpointMetrics[ep].failCount > 0);
+const allErrors = {}; 
+endpointsWithErrors.forEach(ep => {
+  const m = finalEndpointMetrics[ep];
+  Object.keys(m.codes || {}).forEach(code => {
+    if (!code.match(/^2\d{2}$/) && m.codes[code] > 0) {
+      const key = `${ep}:${code}`;
+      allErrors[key] = m.codes[code];
+    }
+  });
+});
+const totalErrors = Object.values(allErrors).reduce((sum, count) => sum + count, 0);
+
+const errorTableHtml = totalErrors === 0 ? '<p>No errors recorded (Status codes other than 2xx).</p>' : `
+<table class="table table-striped table-bordered">
+  <thead class="table-dark">
+    <tr>
+      <th>Endpoint</th>
+      <th>Status Code</th>
+      <th>Count</th>
+      <th>Proportion (%)</th>
+    </tr>
+  </thead>
+  <tbody>
+    ${Object.keys(allErrors).sort().map(key => {
+      const [endpoint, code] = key.split(':');
+      const count = allErrors[key];
+      const proportion = totalErrors > 0 ? ((count / totalErrors) * 100).toFixed(2) : 0;
+      return `
+        <tr>
+          <td style="text-align:left;">${endpoint}</td>
+          <td>${code}</td>
+          <td>${count}</td>
+          <td>${proportion}</td>
+        </tr>
+      `;
+    }).join('')}
+  </tbody>
+</table>
+`;
+
+// Helper to generate the main chart div based on visibility config
+const createChartDiv = (id, title) => `
+<div id="${id}-container" style="display: ${CHART_TOGGLE_CONFIG[id] ? 'block' : 'none'};">
+    <div id="${id}" style='height:400px;'></div>
+</div>
+`;
+
+
+// --- Generate full Option A dashboard HTML (Updated to use AGGREGATED_TIMELINE_DATA) ---
+const dashboardHtml = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Artillery Full Dashboard</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+<script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+<style>
+body{padding:20px;font-family:sans-serif;background:#f7f8fa;}
+.card{margin-bottom:16px;border-radius:12px;box-shadow:0 2px 6px rgba(0,0,0,0.08);}
+.card-body{padding:20px;}
+.table{font-size:0.875rem;text-align:center;}
+.endpoint-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding: 10px 0; border-bottom: 1px solid #eee;}
+.endpoint-row:last-child { border-bottom: none; }
+.badge{font-weight:600;padding:6px 12px;border-radius:8px;margin-left:6px;font-size:0.9rem;}
+.badge-success{background-color:#28a745;color:#fff;}
+.badge-danger{background-color:#dc3545;color:#fff;}
+.chart-container-row { display: flex; flex-wrap: wrap; margin: 0 -10px; }
+.chart-container-col { flex: 0 0 50%; max-width: 50%; padding: 0 10px; box-sizing: border-box; }
+.chart-container-col h6 { text-align: center; }
+</style>
+</head>
+<body>
+<div class='container-fluid'>
+<h3>🚀 Artillery Performance Dashboard: ${runId}</h3>
+
+<div class='card'><div class='card-body'>
+  <h5>⚙️ Configuration & Run Details</h5>
+  <div class="row">
+    <div class="col-md-4"><b>Start Time (Filtered):</b> ${startTime}</div>
+    <div class="col-md-4"><b>End Time (Filtered):</b> ${endTime}</div>
+    <div class="col-md-4"><b>Total Transactions (Filtered):</b> ${totalTransactions}</div>
+  </div>
+  <hr>
+  <h6>📊 Chart Toggle (Aggregation Factor: ${CHART_AGGREGATION_FACTOR})</h6>
+  <div id="chart-toggles">
+      ${Object.keys(CHART_TOGGLE_CONFIG).map(id => `
+          <label class="form-check-label me-3">
+              <input class="form-check-input" type="checkbox" id="toggle-${id}" onclick="toggleChart('${id}')" ${CHART_TOGGLE_CONFIG[id] ? 'checked' : ''}>
+              ${id.replace('chart-', '').toUpperCase()}
+          </label>
+      `).join('')}
+  </div>
+</div></div>
+
+<div class='card'><div class='card-body'>
+  <h5>📄 Summary Table (Filtered Data)</h5>
+  ${summaryTableHtml}
+</div></div>
+
+<div class='card'><div class='card-body'>
+  <h5>⚠️ Error Breakdown (Non-2xx Statuses)</h5>
+  ${errorTableHtml}
+</div></div>
+
+<div class='card'><div class='card-body'>
+<h5>📈 Response Time & Transaction Charts</h5>
+${createChartDiv('chart-rps', 'Total Request Rate (RPS) Timeline')}
+${createChartDiv('chart-avg', 'Avg Response Time (ms)')}
+${createChartDiv('chart-p90', 'P90 Response Time (ms)')}
+${createChartDiv('chart-p95', 'P95 Response Time (ms)')}
+${createChartDiv('chart-p99', 'P99 Response Time (ms)')}
+${createChartDiv('chart-trx', 'Requests per Endpoint (Count per Interval)')}
+</div></div>
+
+<div class='card'><div class='card-body'><h5>🔎 Per-endpoint breakdown (Filtered)</h5>
+${Object.keys(finalEndpointMetrics).sort().map(ep => `
+<div class='endpoint-row'>
+  <div style='flex:1'><b>${ep}</b></div>
+  <a class='btn btn-sm btn-outline-primary' data-bs-toggle='collapse' href='#collapse-${ep}'>Details</a>
+</div>
+<div class='collapse' id='collapse-${ep}'>
+  <div class='card card-body'>
+    <div class='chart-container-row'>
+        
+        <div class='chart-container-col'>
+            <h6 class="mt-2">Response Time Timeline</h6>
+            <div id='chart-${ep}-rt' style='height:300px;'></div>
+            
+            <h6 class="mt-4">Requests Per Second (RPS) Timeline</h6>
+            <div id='chart-${ep}-rps-timeline' style='height:300px;'></div>
+        </div>
+
+        <div class='chart-container-col'>
+            <h6 class="mt-2">HTTP Status Codes Count Timeline</h6>
+            <div id='chart-${ep}-codes-timeline' style='height:300px;'></div>
+        </div>
+    </div>
+  </div>
+</div>`).join('')}
+</div></div>
+</div>
+
+<script src='https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js'></script>
+<script>
+// --- Data for charts now uses aggregated data ---
+const ELAPSED_SECONDS = ${JSON.stringify(ELAPSED_SECONDS)};
+const TOTAL_RPS_TIMELINE = ${JSON.stringify(TOTAL_RPS_TIMELINE)};
+const TIMELINE = ${JSON.stringify(AGGREGATED_TIMELINE_DATA)}; // <-- Use AGGREGATED_TIMELINE_DATA
+const ENDPOINTS = ${JSON.stringify(Object.keys(finalEndpointMetrics).sort())};
+const CHART_TOGGLE_CONFIG_JS = ${JSON.stringify(CHART_TOGGLE_CONFIG)};
+
+const AXIS_TITLE = 'Elapsed Seconds (Aggregated)';
+const CHART_LAYOUT = { 
+  margin: { t: 40, b: 40, l: 40, r: 40 },
+  hovermode: 'x unified'
+};
+
+function toggleChart(chartId) {
+    const container = document.getElementById(chartId + '-container');
+    const isChecked = document.getElementById('toggle-' + chartId).checked;
+    container.style.display = isChecked ? 'block' : 'none';
+    if (isChecked) {
+        // Redraw only if visible
+        Plotly.relayout(chartId, {});
+    }
+}
+
+function plotMainCharts() {
+    // 1. Total Request Rate (RPS)
+    if (CHART_TOGGLE_CONFIG_JS['chart-rps']) {
+        Plotly.newPlot('chart-rps', [
+            {x:ELAPSED_SECONDS, y:TOTAL_RPS_TIMELINE, mode:'lines+markers', name:'Total RPS'}
+        ], {
+            ...CHART_LAYOUT,
+            title:'Total Request Rate (RPS) Timeline', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'Requests/sec', rangemode: 'tozero'} 
+        });
+    }
+
+    // 2. Avg Response Time
+    if (CHART_TOGGLE_CONFIG_JS['chart-avg']) {
+        Plotly.newPlot('chart-avg', ENDPOINTS.map(ep=>({x:ELAPSED_SECONDS, y:TIMELINE[ep].avg, mode:'lines+markers', name:ep})), {
+            title:'Avg Response Time (ms)', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'ms', rangemode: 'tozero'}, 
+            ...CHART_LAYOUT
+        });
+    }
+
+    // 3. P90 Response Time
+    if (CHART_TOGGLE_CONFIG_JS['chart-p90']) {
+        Plotly.newPlot('chart-p90', ENDPOINTS.map(ep=>({x:ELAPSED_SECONDS, y:TIMELINE[ep].p90, mode:'lines+markers', name:ep})), {
+            title:'P90 Response Time (ms)', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'ms', rangemode: 'tozero'}, 
+            ...CHART_LAYOUT
+        });
+    }
+    
+    // 4. P95 Response Time
+    if (CHART_TOGGLE_CONFIG_JS['chart-p95']) {
+        Plotly.newPlot('chart-p95', ENDPOINTS.map(ep=>({x:ELAPSED_SECONDS, y:TIMELINE[ep].p95, mode:'lines+markers', name:ep})), {
+            title:'P95 Response Time (ms)', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'ms', rangemode: 'tozero'}, 
+            ...CHART_LAYOUT
+        });
+    }
+    
+    // 5. P99 Response Time
+    if (CHART_TOGGLE_CONFIG_JS['chart-p99']) {
+        Plotly.newPlot('chart-p99', ENDPOINTS.map(ep=>({x:ELAPSED_SECONDS, y:TIMELINE[ep].p99, mode:'lines+markers', name:ep})), {
+            title:'P99 Response Time (ms)', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'ms', rangemode: 'tozero'}, 
+            ...CHART_LAYOUT
+        });
+    }
+    
+    // 6. Request Count per Endpoint (Total Transactions)
+    if (CHART_TOGGLE_CONFIG_JS['chart-trx']) {
+        Plotly.newPlot('chart-trx', ENDPOINTS.map(ep=>({x:ELAPSED_SECONDS, y:TIMELINE[ep].trx_count, mode:'lines+markers', name:ep})), {
+            title:'Requests per Endpoint (Count per Interval)', 
+            xaxis:{title:AXIS_TITLE}, 
+            yaxis:{title:'Requests', rangemode: 'tozero'}, 
+            ...CHART_LAYOUT
+        });
+    }
+}
+
+window.onload = plotMainCharts;
+
+
+// Per-endpoint Collapse Charts: 
+ENDPOINTS.forEach(ep=>{
+  const collapse=document.getElementById('collapse-'+ep);
+  collapse.addEventListener('shown.bs.collapse', ()=>{
+    const epData = TIMELINE[ep];
+    
+    // 1. Response Time Timeline 
+    Plotly.newPlot('chart-'+ep+'-rt', [
+      {x:ELAPSED_SECONDS, y:epData.avg, mode:'lines+markers', name:'Avg'},
+      {x:ELAPSED_SECONDS, y:epData.p90, mode:'lines+markers', name:'P90'},
+      {x:ELAPSED_SECONDS, y:epData.p95, mode:'lines+markers', name:'P95'},
+      {x:ELAPSED_SECONDS, y:epData.p99, mode:'lines+markers', name:'P99'}
+    ], {
+        title:ep+' Response Times', 
+        xaxis:{title:AXIS_TITLE}, 
+        yaxis:{title:'ms', rangemode: 'tozero'}, 
+        ...CHART_LAYOUT
+    });
+    
+    // 2. Requests Per Second (RPS) Timeline
+    Plotly.newPlot('chart-'+ep+'-rps-timeline', [
+      {x:ELAPSED_SECONDS, y:epData.rps, mode:'lines+markers', name:'RPS'}
+    ], {
+        title:ep+' Requests Per Second', 
+        xaxis:{title:AXIS_TITLE}, 
+        yaxis:{title:'RPS', rangemode: 'tozero'}, 
+        ...CHART_LAYOUT
+    });
+
+    // 3. HTTP Status Codes Count Timeline (LINE GRAPH)
+    const codesData = epData.codes;
+    const codesTraces = Object.keys(codesData).filter(code => codesData[code].some(v => v > 0)).map(code => ({
+        x: ELAPSED_SECONDS,
+        y: codesData[code],
+        mode: 'lines+markers',
+        name: code
+    }));
+
+    if (codesTraces.length > 0) {
+      Plotly.newPlot('chart-'+ep+'-codes-timeline', codesTraces, {
+        title:ep+' HTTP Status Codes Count Over Time', 
+        xaxis:{title:AXIS_TITLE}, 
+        yaxis:{title:'Count', rangemode: 'tozero'}, 
+        ...CHART_LAYOUT
+      });
+    } else {
+      document.getElementById('chart-'+ep+'-codes-timeline').innerHTML = '<p class="text-center">No status codes recorded for this endpoint in the filtered duration.</p>';
+    }
+
+  }, {once:true});
+});
+</script>
+</body>
+</html>`;
+
+fs.writeFileSync(path.join(widgetDir, 'widget.html'), dashboardHtml);
+console.log(`✅ Full dashboard HTML created (Aggregation Factor: ${CHART_AGGREGATION_FACTOR})`);
+
+// --- Copy original files to attachments folder and update source paths ---
+// ... (Attachment logic remains the same)
+const artilleryAttachmentName = path.basename(artilleryFile);
+const slaAttachmentName = path.basename(slaFile);
+
+try {
+    fs.copyFileSync(artilleryFile, path.join(attachmentsDir, artilleryAttachmentName));
+    console.log(`✅ Copied Artillery JSON to ${attachmentsDir}`);
+} catch (e) {
+    console.error(`❌ Could not copy Artillery file ${artilleryFile}: ${e.message}`);
+}
+
+try {
+    if (fs.existsSync(slaFile)) {
+        fs.copyFileSync(slaFile, path.join(attachmentsDir, slaAttachmentName));
+        console.log(`✅ Copied SLA JSON to ${attachmentsDir}`);
+    } else {
+        console.log(`ℹ️ SLA file not found, skipping copy.`);
+    }
+} catch (e) {
+    console.error(`❌ Could not copy SLA file ${slaFile}: ${e.message}`);
+}
+
+// --- Create overall summary test for Allure ---
+const summaryTest = {
+  // ... (Summary test object remains the same)
+  uuid: uuidv4(),
+  name: `${runId} - Overall Performance Summary`,
+  fullName: `${runId}.Summary`,
+  status: 'passed',
+  stage: "finished",
+  labels: [{ name: "suite", value: runId }],
+  steps: Object.entries(finalEndpointMetrics).map(([endpoint, metrics]) => {
+    const overallP90 = metrics.p90 || 0;
+    const sla = slaConfig[endpoint] || defaultSLA;
+    const pass = (overallP90 <= sla.p90 && metrics.totalCount >= sla.minCount) ? "passed" : "failed";
+    return { name: endpoint, status: pass, stage: "finished" };
+  }),
+  attachments: [
+    { name: "Full Artillery JSON", type: "application/json", source: `attachments/${artilleryAttachmentName}` },
+    { name: "SLA JSON", type: "application/json", source: `attachments/${slaAttachmentName}` },
+    { name: "Performance Graphs", type: "text/html", source: "widgets/performance-widget/widget.html" }
+  ]
+};
+
+fs.writeFileSync(path.join(outputDir, `${summaryTest.uuid}-result.json`), JSON.stringify(summaryTest, null, 2));
+console.log("🏁 Overall summary test created!");
